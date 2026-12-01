@@ -98,18 +98,15 @@ CYAN  = '\033[1;36m'
 # 圆周率
 PI = 3.1415926535897
 
-# 按压没充上多是桩顶在右半边；回充板只靠转向对准，会抵消叠加在它速度上的偏置，
-# 所以按压退开后不跟回充板的速度，自己带转向倒车顶回去，让左半边有效充电片先压上
-RETRY_PUSH_SPEED = 0.05            # m/s
-RETRY_PUSH_TURN = 0.10             # rad/s，正值左轮倒得比右轮快
-RETRY_PUSH_TIMEOUT = 2.0           # s，碰到桩或超时就交回回充板引导
-
-# 对接时的充电确认与按压重试
-CHARGE_CURRENT_THRESHOLD = 600.0   # mA，只碰到检测区时电流也有几百 mA
-CHARGE_CONFIRM_DURATION = 1.0      # 电流需连续保持的秒数
-FRAME_TIMEOUT = 0.5                # 帧间隔超过该值则停车并重新计时
-PRESSURE_RETRY_TIMEOUT = 60.0      # 从第一次按压开始累计
-PRESSURE_PULL_SPEED = 0.05         # 按压未充上电时向前退开，再由回充板引导重新倒车
+# 回充对接参数
+RETRY_PUSH_SPEED = 0.05
+RETRY_PUSH_TURN = 0.10
+RETRY_PUSH_TIMEOUT = 2.0
+CHARGE_CURRENT_THRESHOLD = 600.0   # mA
+CHARGE_CONFIRM_DURATION = 1.0
+FRAME_TIMEOUT = 0.5
+PRESSURE_RETRY_TIMEOUT = 60.0
+PRESSURE_PULL_SPEED = 0.05
 DOCKING_TOTAL_TIMEOUT = 180.0
 
 if os.name == 'nt':
@@ -311,53 +308,54 @@ class CombinedAutoRecharger(Node):
 
     def Pub_Charger_marker(self, p_x, p_y, o_z, o_w):
         '''发布目标点可视化话题'''
-        
+
         markerArray = MarkerArray()
-        
-        # 获取当前时间戳
+
         current_time = self.get_clock().now().to_msg()
 
-        marker_shape = Marker()  # 创建marker对象
-        marker_shape.id = 0  # 必须赋值id
-        marker_shape.header.frame_id = 'map'  # 以哪一个TF坐标为原点
-        marker_shape.header.stamp = current_time  # 添加时间戳
-        marker_shape.type = Marker.ARROW  # TEXT_VIEW_FACING #一直面向屏幕的字符格式
-        marker_shape.action = Marker.ADD  # 添加marker
-        marker_shape.scale.x = 0.5  # marker大小
-        marker_shape.scale.y = 0.05  # marker大小
-        marker_shape.scale.z = 0.05  # marker大小，对于字符只有z起作用
-        marker_shape.pose.position.x = p_x  # 字符位置
-        marker_shape.pose.position.y = p_y  # 字符位置
-        marker_shape.pose.position.z = 0.1  # msg.position.z #字符位置
-        marker_shape.pose.orientation.z = o_z  # 字符位置
-        marker_shape.pose.orientation.w = o_w  # 字符位置
-        marker_shape.color.r = 1.0  # 字符颜色R(红色)通道
-        marker_shape.color.g = 0.0  # 字符颜色G(绿色)通道
-        marker_shape.color.b = 0.0  # 字符颜色B(蓝色)通道
-        marker_shape.color.a = 1.0  # 字符透明度
-        markerArray.markers.append(marker_shape)  # 添加元素进数组
-        
-        marker_string = Marker()  # 创建marker对象
-        marker_string.id = 1  # 必须赋值id
-        marker_string.header.frame_id = 'map'  # 以哪一个TF坐标为原点
-        marker_string.header.stamp = current_time  # 添加时间戳
-        marker_string.type = Marker.TEXT_VIEW_FACING  # 一直面向屏幕的字符格式
-        marker_string.action = Marker.ADD  # 添加marker
-        marker_string.scale.x = 0.5  # marker大小
-        marker_string.scale.y = 0.5  # marker大小
-        marker_string.scale.z = 0.5  # marker大小，对于字符只有z起作用
-        marker_string.color.a = 1.0  # 字符透明度
-        marker_string.color.r = 1.0  # 字符颜色R(红色)通道
-        marker_string.color.g = 0.0  # 字符颜色G(绿色)通道
-        marker_string.color.b = 0.0  # 字符颜色B(蓝色)通道
-        marker_string.pose.position.x = p_x  # 字符位置
-        marker_string.pose.position.y = p_y  # 字符位置
-        marker_string.pose.position.z = 0.1  # msg.position.z #字符位置
-        marker_string.pose.orientation.z = o_z  # 字符位置
-        marker_string.pose.orientation.w = o_w  # 字符位置
-        marker_string.text = 'Charger'  # 字符内容
-        markerArray.markers.append(marker_string)  # 添加元素进数组
-        self.Charger_marker_pub.publish(markerArray)  # 发布markerArray，rviz订阅并进行可视化
+        # 箭头
+        marker_shape = Marker()
+        marker_shape.id = 0
+        marker_shape.header.frame_id = 'map'
+        marker_shape.header.stamp = current_time
+        marker_shape.type = Marker.ARROW
+        marker_shape.action = Marker.ADD
+        marker_shape.scale.x = 0.5
+        marker_shape.scale.y = 0.05
+        marker_shape.scale.z = 0.05
+        marker_shape.pose.position.x = p_x
+        marker_shape.pose.position.y = p_y
+        marker_shape.pose.position.z = 0.1
+        marker_shape.pose.orientation.z = o_z
+        marker_shape.pose.orientation.w = o_w
+        marker_shape.color.r = 1.0
+        marker_shape.color.g = 0.0
+        marker_shape.color.b = 0.0
+        marker_shape.color.a = 1.0
+        markerArray.markers.append(marker_shape)
+
+        # 文字
+        marker_string = Marker()
+        marker_string.id = 1
+        marker_string.header.frame_id = 'map'
+        marker_string.header.stamp = current_time
+        marker_string.type = Marker.TEXT_VIEW_FACING
+        marker_string.action = Marker.ADD
+        marker_string.scale.x = 0.5
+        marker_string.scale.y = 0.5
+        marker_string.scale.z = 0.5  # 文字只用 z 控制大小
+        marker_string.color.a = 1.0
+        marker_string.color.r = 1.0
+        marker_string.color.g = 0.0
+        marker_string.color.b = 0.0
+        marker_string.pose.position.x = p_x
+        marker_string.pose.position.y = p_y
+        marker_string.pose.position.z = 0.1
+        marker_string.pose.orientation.z = o_z
+        marker_string.pose.orientation.w = o_w
+        marker_string.text = 'Charger'
+        markerArray.markers.append(marker_string)
+        self.Charger_marker_pub.publish(markerArray)
 
     def Position_Update_callback(self, topic):
         '''更新json文件中的充电桩位置'''
@@ -498,14 +496,14 @@ class CombinedAutoRecharger(Node):
             last_mode = None
 
             while self.serial_control_active:
-                if time.monotonic() - docking_start >= DOCKING_TOTAL_TIMEOUT:
+                if time.monotonic() - docking_start >= DOCKING_TOTAL_TIMEOUT:  # 对接超时
                     self.publish_speed()
                     print_and_fixRetract(f'{RED}Docking failed: no stable charging current within '
                                          f'{DOCKING_TOTAL_TIMEOUT:.0f} s{RESET}')
                     break
 
                 frame = self.parser.read_frame(FRAME_TIMEOUT)
-                if frame is None:
+                if frame is None:  # 串口无数据
                     self.publish_speed()
                     charge_confirm_start = None
                     last_frame_time = None
@@ -518,7 +516,7 @@ class CombinedAutoRecharger(Node):
                 mode = frame['mode']
                 current = frame['actual_current']
 
-                if current >= CHARGE_CURRENT_THRESHOLD:
+                if current >= CHARGE_CURRENT_THRESHOLD:  # 充电电流达标
                     self.publish_speed()
                     last_mode = None
                     if charge_confirm_start is None:
@@ -530,8 +528,7 @@ class CombinedAutoRecharger(Node):
                     continue
                 charge_confirm_start = None
 
-                if frame['infrared_bits'][7] or mode in (0xAA, 0xCF):
-                    # 充电标志和充电区状态在没充上电时也会出现，只停车等电流
+                if frame['infrared_bits'][7] or mode in (0xAA, 0xCF):  # 接触充电桩
                     self.publish_speed()
                     push_start = None
                     if last_mode != 'contact':
@@ -539,8 +536,8 @@ class CombinedAutoRecharger(Node):
                                              f'waiting for charging current{RESET}')
                         last_mode = 'contact'
 
-                elif mode == 0x01:
-                    if push_pending:
+                elif mode == 0x01:  # 正常模式
+                    if push_pending:  # 按压重试倒车
                         push_pending = False
                         push_start = now
                         print_and_fixRetract(f'{YELLOW}Retry push - reversing back on our own, '
@@ -555,7 +552,7 @@ class CombinedAutoRecharger(Node):
                                          f'-> sent x={linear_x:.3f}, z={angular_z:.3f}')
                     last_mode = mode
 
-                elif mode == 0xBB:
+                elif mode == 0xBB:  # 测压区
                     push_pending = True
                     push_start = None
                     if pressure_total_start is None:
@@ -579,7 +576,7 @@ class CombinedAutoRecharger(Node):
                         self.publish_speed()
                         last_mode = None
 
-                else:
+                else:  # 未知模式
                     self.publish_speed()
                     push_start = None
                     if last_mode != mode:
