@@ -98,6 +98,17 @@ CYAN  = '\033[1;36m'
 # 圆周率
 PI = 3.1415926535897
 
+# 回充对接参数
+RETRY_PUSH_SPEED = 0.05
+RETRY_PUSH_TURN = 0.10
+RETRY_PUSH_TIMEOUT = 2.0
+CHARGE_CURRENT_THRESHOLD = 600.0   # mA
+CHARGE_CONFIRM_DURATION = 1.0
+FRAME_TIMEOUT = 0.5
+PRESSURE_RETRY_TIMEOUT = 60.0
+PRESSURE_PULL_SPEED = 0.05
+DOCKING_TOTAL_TIMEOUT = 180.0
+
 if os.name == 'nt':
     import msvcrt
 else:
@@ -297,53 +308,54 @@ class CombinedAutoRecharger(Node):
 
     def Pub_Charger_marker(self, p_x, p_y, o_z, o_w):
         '''发布目标点可视化话题'''
-        
+
         markerArray = MarkerArray()
-        
-        # 获取当前时间戳
+
         current_time = self.get_clock().now().to_msg()
 
-        marker_shape = Marker()  # 创建marker对象
-        marker_shape.id = 0  # 必须赋值id
-        marker_shape.header.frame_id = 'map'  # 以哪一个TF坐标为原点
-        marker_shape.header.stamp = current_time  # 添加时间戳
-        marker_shape.type = Marker.ARROW  # TEXT_VIEW_FACING #一直面向屏幕的字符格式
-        marker_shape.action = Marker.ADD  # 添加marker
-        marker_shape.scale.x = 0.5  # marker大小
-        marker_shape.scale.y = 0.05  # marker大小
-        marker_shape.scale.z = 0.05  # marker大小，对于字符只有z起作用
-        marker_shape.pose.position.x = p_x  # 字符位置
-        marker_shape.pose.position.y = p_y  # 字符位置
-        marker_shape.pose.position.z = 0.1  # msg.position.z #字符位置
-        marker_shape.pose.orientation.z = o_z  # 字符位置
-        marker_shape.pose.orientation.w = o_w  # 字符位置
-        marker_shape.color.r = 1.0  # 字符颜色R(红色)通道
-        marker_shape.color.g = 0.0  # 字符颜色G(绿色)通道
-        marker_shape.color.b = 0.0  # 字符颜色B(蓝色)通道
-        marker_shape.color.a = 1.0  # 字符透明度
-        markerArray.markers.append(marker_shape)  # 添加元素进数组
-        
-        marker_string = Marker()  # 创建marker对象
-        marker_string.id = 1  # 必须赋值id
-        marker_string.header.frame_id = 'map'  # 以哪一个TF坐标为原点
-        marker_string.header.stamp = current_time  # 添加时间戳
-        marker_string.type = Marker.TEXT_VIEW_FACING  # 一直面向屏幕的字符格式
-        marker_string.action = Marker.ADD  # 添加marker
-        marker_string.scale.x = 0.5  # marker大小
-        marker_string.scale.y = 0.5  # marker大小
-        marker_string.scale.z = 0.5  # marker大小，对于字符只有z起作用
-        marker_string.color.a = 1.0  # 字符透明度
-        marker_string.color.r = 1.0  # 字符颜色R(红色)通道
-        marker_string.color.g = 0.0  # 字符颜色G(绿色)通道
-        marker_string.color.b = 0.0  # 字符颜色B(蓝色)通道
-        marker_string.pose.position.x = p_x  # 字符位置
-        marker_string.pose.position.y = p_y  # 字符位置
-        marker_string.pose.position.z = 0.1  # msg.position.z #字符位置
-        marker_string.pose.orientation.z = o_z  # 字符位置
-        marker_string.pose.orientation.w = o_w  # 字符位置
-        marker_string.text = 'Charger'  # 字符内容
-        markerArray.markers.append(marker_string)  # 添加元素进数组
-        self.Charger_marker_pub.publish(markerArray)  # 发布markerArray，rviz订阅并进行可视化
+        # 箭头
+        marker_shape = Marker()
+        marker_shape.id = 0
+        marker_shape.header.frame_id = 'map'
+        marker_shape.header.stamp = current_time
+        marker_shape.type = Marker.ARROW
+        marker_shape.action = Marker.ADD
+        marker_shape.scale.x = 0.5
+        marker_shape.scale.y = 0.05
+        marker_shape.scale.z = 0.05
+        marker_shape.pose.position.x = p_x
+        marker_shape.pose.position.y = p_y
+        marker_shape.pose.position.z = 0.1
+        marker_shape.pose.orientation.z = o_z
+        marker_shape.pose.orientation.w = o_w
+        marker_shape.color.r = 1.0
+        marker_shape.color.g = 0.0
+        marker_shape.color.b = 0.0
+        marker_shape.color.a = 1.0
+        markerArray.markers.append(marker_shape)
+
+        # 文字
+        marker_string = Marker()
+        marker_string.id = 1
+        marker_string.header.frame_id = 'map'
+        marker_string.header.stamp = current_time
+        marker_string.type = Marker.TEXT_VIEW_FACING
+        marker_string.action = Marker.ADD
+        marker_string.scale.x = 0.5
+        marker_string.scale.y = 0.5
+        marker_string.scale.z = 0.5  # 文字只用 z 控制大小
+        marker_string.color.a = 1.0
+        marker_string.color.r = 1.0
+        marker_string.color.g = 0.0
+        marker_string.color.b = 0.0
+        marker_string.pose.position.x = p_x
+        marker_string.pose.position.y = p_y
+        marker_string.pose.position.z = 0.1
+        marker_string.pose.orientation.z = o_z
+        marker_string.pose.orientation.w = o_w
+        marker_string.text = 'Charger'
+        markerArray.markers.append(marker_string)
+        self.Charger_marker_pub.publish(markerArray)
 
     def Position_Update_callback(self, topic):
         '''更新json文件中的充电桩位置'''
@@ -473,60 +485,120 @@ class CombinedAutoRecharger(Node):
             
             self.serial_control_active = True
             print_and_fixRetract(f'{GREEN}Serial control started successfully{RESET}')
-            
+
+            docking_start = time.monotonic()
+            pressure_total_start = None
+            pressure_start = None
+            push_pending = False
+            push_start = None
+            charge_confirm_start = None
+            last_frame_time = None
+            last_mode = None
+
             while self.serial_control_active:
-                # 开始读取数据
-                x_speed, z_speed, which_mode, infrared_bits = self.parser.read_serial_data()
-                
-                if infrared_bits[7] == 0:  # 无障碍物
-                    if which_mode == 0x01:  # 正常模式
-                        # 直接发布ROS2 Twist消息
-                        twist_msg = Twist()
-                        twist_msg.linear.x = float(x_speed)
-                        twist_msg.linear.y = 0.0
-                        twist_msg.angular.z = float(z_speed)
-                        self.cmd_vel_pub.publish(twist_msg)
-                        print_and_fixRetract(f'Normal mode - Speed: x={x_speed}, z={z_speed}')
-                        
-                    elif which_mode == 0xBB:  # 测压区
-                        # 停止运动
-                        stop_msg = Twist()
-                        self.cmd_vel_pub.publish(stop_msg)
-                        print_and_fixRetract(f'{YELLOW}Pressure zone - Stop movement{RESET}')
-                        
-                    elif which_mode == 0xAA:  # 充电区
-                        # 停止运动
-                        stop_msg = Twist()
-                        self.cmd_vel_pub.publish(stop_msg)
-                        print_and_fixRetract(f'{GREEN}Charging zone - Stop movement{RESET}')
-                        break  # 充电完成后退出
-                        
-                    elif which_mode == 0xCF:  # 急停模式
-                        emergency_stop_msg = Twist()  # 所有速度都为0
-                        self.cmd_vel_pub.publish(emergency_stop_msg)
-                        print_and_fixRetract(f'{RED}Emergency stop mode - Immediate stop{RESET}')
-                        break
-                        
-                else:  # 检测到障碍物
-                    obstacle_stop_msg = Twist()  # 所有速度都为0
-                    self.cmd_vel_pub.publish(obstacle_stop_msg)
-                    print_and_fixRetract(f'{RED}Obstacle detected - Stop movement{RESET}')
+                if time.monotonic() - docking_start >= DOCKING_TOTAL_TIMEOUT:  # 对接超时
+                    self.publish_speed()
+                    print_and_fixRetract(f'{RED}Docking failed: no stable charging current within '
+                                         f'{DOCKING_TOTAL_TIMEOUT:.0f} s{RESET}')
                     break
-                    
+
+                frame = self.parser.read_frame(FRAME_TIMEOUT)
+                if frame is None:  # 串口无数据
+                    self.publish_speed()
+                    charge_confirm_start = None
+                    last_frame_time = None
+                    continue
+
+                now = time.monotonic()
+                if last_frame_time is not None and now - last_frame_time > FRAME_TIMEOUT:
+                    charge_confirm_start = None
+                last_frame_time = now
+                mode = frame['mode']
+                current = frame['actual_current']
+
+                if current >= CHARGE_CURRENT_THRESHOLD:  # 充电电流达标
+                    self.publish_speed()
+                    last_mode = None
+                    if charge_confirm_start is None:
+                        charge_confirm_start = now
+                    elif now - charge_confirm_start >= CHARGE_CONFIRM_DURATION:
+                        print_and_fixRetract(f'{GREEN}Charging confirmed: {current:.0f} mA held '
+                                             f'{CHARGE_CONFIRM_DURATION:.1f} s{RESET}')
+                        break
+                    continue
+                charge_confirm_start = None
+
+                if frame['infrared_bits'][7] or mode in (0xAA, 0xCF):  # 接触充电桩
+                    self.publish_speed()
+                    push_start = None
+                    if last_mode != 'contact':
+                        print_and_fixRetract(f'{YELLOW}Contact (mode 0x{mode:02X}) - '
+                                             f'waiting for charging current{RESET}')
+                        last_mode = 'contact'
+
+                elif mode == 0x01:  # 正常模式
+                    if push_pending:  # 按压重试倒车
+                        push_pending = False
+                        push_start = now
+                        print_and_fixRetract(f'{YELLOW}Retry push - reversing back on our own, '
+                                             f'left side first{RESET}')
+                    if push_start is not None and now - push_start < RETRY_PUSH_TIMEOUT:
+                        linear_x, angular_z = -RETRY_PUSH_SPEED, RETRY_PUSH_TURN
+                    else:
+                        push_start = None
+                        linear_x, angular_z = frame['x_speed'], frame['z_speed']
+                    self.publish_speed(linear_x, angular_z)
+                    print_and_fixRetract(f'Normal mode - board x={frame["x_speed"]}, z={frame["z_speed"]} '
+                                         f'-> sent x={linear_x:.3f}, z={angular_z:.3f}')
+                    last_mode = mode
+
+                elif mode == 0xBB:  # 测压区
+                    push_pending = True
+                    push_start = None
+                    if pressure_total_start is None:
+                        pressure_total_start = now
+                    if last_mode != 0xBB:
+                        print_and_fixRetract(f'{YELLOW}Pressure zone without charging current - '
+                                             f'pulling forward to retry{RESET}')
+                        last_mode = 0xBB
+                        pressure_start = now
+                    pressure_elapsed = now - pressure_total_start
+                    if pressure_elapsed >= PRESSURE_RETRY_TIMEOUT:
+                        self.publish_speed()
+                        print_and_fixRetract(f'{RED}Docking failed: still no charging current after '
+                                             f'{PRESSURE_RETRY_TIMEOUT:.0f} s of pressure retries, '
+                                             f'check contact alignment{RESET}')
+                        break
+                    pull_duration = 1.0 if pressure_elapsed >= 5.0 else 0.5
+                    if now - pressure_start < pull_duration:
+                        self.publish_speed(PRESSURE_PULL_SPEED)
+                    else:
+                        self.publish_speed()
+                        last_mode = None
+
+                else:  # 未知模式
+                    self.publish_speed()
+                    push_start = None
+                    if last_mode != mode:
+                        print_and_fixRetract(f'{YELLOW}Unknown mode 0x{mode:02X} - holding{RESET}')
+                        last_mode = mode
+
         except KeyboardInterrupt:
             print_and_fixRetract("Serial control interrupted by user")
-            # 发布停止消息
-            emergency_stop = Twist()
-            self.cmd_vel_pub.publish(emergency_stop)
+            self.publish_speed()
         except Exception as e:
             print_and_fixRetract(f"{RED}Serial control error: {e}{RESET}")
-            # 发布停止消息
-            emergency_stop = Twist()
-            self.cmd_vel_pub.publish(emergency_stop)
+            self.publish_speed()
         finally:
             if self.parser:
                 self.parser.close_serial()
             print_and_fixRetract("Serial control stopped")
+
+    def publish_speed(self, linear_x=0.0, angular_z=0.0):
+        twist_msg = Twist()
+        twist_msg.linear.x = float(linear_x)
+        twist_msg.angular.z = float(angular_z)
+        self.cmd_vel_pub.publish(twist_msg)
 
     def stop_serial_control(self):
         """停止串口控制功能"""
