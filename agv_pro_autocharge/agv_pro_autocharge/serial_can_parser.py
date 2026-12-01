@@ -83,43 +83,52 @@ class SerialCANParser:
               f"R_A: {self.infrared_bits[5]}, infrared_flag : {self.infrared_bits[6]}, "
               f"Charging flag: {self.infrared_bits[7]}")
               
+    def read_byte_once(self):
+        """读取一个字节，凑齐一帧0x182并解析后返回 True"""
+        byte = self.ser.read(1)
+        if len(self.buffer) < 2:
+            self.buffer.extend(byte)
+            # 帧头必须是 0x41 0x54（AT帧头）
+            if len(self.buffer) == 2 and (self.buffer[0] != 0x41 or self.buffer[1] != 0x54):
+                self.buffer.clear()
+            return False
+
+        self.buffer.extend(byte)
+        if len(self.buffer) < 17:
+            return False
+
+        can_frame_id = self.can_id_check(self.buffer[2:4])  # CAN标准帧ID
+        data_length = self.buffer[6]  # 数据长度
+        data = self.buffer[7:15]  # 数据帧
+        self.buffer.clear()
+        if can_frame_id == 0x182 and data_length == 0x08:
+            self.parse_can_data(data)
+            return True
+        return False
+
     def read_serial_data(self):
-        """读取串口数据并解析"""
-        while True:  # 修改为简单的无限循环，由上层控制退出
-            if self.ser.in_waiting > 0:
-                byte = self.ser.read(1)   # 读取一个字节
-                if len(self.buffer) < 2:
-                    self.buffer.extend(byte)  
-                    if len(self.buffer) == 2:
-                        # 如果帧头为 0x41 0x54，表示为AT帧头，则开始接收数据
-                        if self.buffer[0] != 0x41 or self.buffer[1] != 0x54:
-                            # 如果不是有效的帧头，则清空缓冲区并跳到下次循环
-                            self.buffer.clear()
-                            continue  # 继续等待下一个字节                 
-                else:
-                    self.buffer.extend(byte)
-                    # print("缓冲区内容:", ' '.join(f'{b:02x}' for b in self.buffer)) # debug
-                    # 如果缓冲区字节长度大于等于 17 字节（数据帧长度）
-                    if len(self.buffer) >= 17:
-                        # print("Received Frame (Hex):", ' '.join(f'{byte:02x}' for byte in self.buffer)) # debug
-                        # 解析帧头、CAN帧ID、格式、类型和数据
-                        # at_frame_header = self.buffer[0:2]  # AT帧头
-                        can_frame_id = self.can_id_check(self.buffer[2:4])  # CAN标准帧ID
-                        # can_frame_format = self.buffer[4]  # CAN帧格式（0,标准帧;1,扩展帧）
-                        # can_frame_type = self.buffer[5]  # CAN帧类型（0,数据帧;1,远程帧）
-                        data_length = self.buffer[6]  # 数据长度
-                        data = self.buffer[7:15]  # 数据帧
-                        # print(f"帧ID: 0x{can_frame_id:X}")    # debug
-                        if can_frame_id == 0x182 and data_length == 0x08: # 根据can帧id进行判断
-                            # 如果帧ID为0x182,校验通过,进行数据赋值
-                            self.parse_can_data(data)
-                            # 清空缓冲区，准备下一帧数据
-                            self.buffer.clear()
-                            return self.x_speed, self.z_speed, self.which_mode, self.infrared_bits   # 返回解析后的数据
-                        else:
-                            # 清空缓冲区，准备下一帧数据
-                            self.buffer.clear()
-                            
+        """读取串口数据并解析，阻塞到收到一帧0x182"""
+        while True:
+            if self.ser.in_waiting > 0 and self.read_byte_once():
+                return self.x_speed, self.z_speed, self.which_mode, self.infrared_bits
+
+    def read_frame(self, timeout=0.5):
+        """读取一帧0x182数据，超时返回 None"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.ser.in_waiting <= 0:
+                time.sleep(0.001)
+                continue
+            if self.read_byte_once():
+                return {
+                    'x_speed': self.x_speed,
+                    'z_speed': self.z_speed,
+                    'mode': self.which_mode,
+                    'infrared_bits': self.infrared_bits,
+                    'actual_current': self.actual_current,
+                }
+        return None
+
     def read_serial_response(self):
         """读取串口响应数据，直到接收到 '\r\n' 或超时"""
         response = bytearray()  # 使用 bytearray 来存储原始字节流
