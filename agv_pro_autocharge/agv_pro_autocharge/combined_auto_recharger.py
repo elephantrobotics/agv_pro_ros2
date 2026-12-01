@@ -98,6 +98,20 @@ CYAN  = '\033[1;36m'
 # 圆周率
 PI = 3.1415926535897
 
+# 按压没充上多是桩顶在右半边；回充板只靠转向对准，会抵消叠加在它速度上的偏置，
+# 所以按压退开后不跟回充板的速度，自己带转向倒车顶回去，让左半边有效充电片先压上
+RETRY_PUSH_SPEED = 0.05            # m/s
+RETRY_PUSH_TURN = 0.10             # rad/s，正值左轮倒得比右轮快
+RETRY_PUSH_TIMEOUT = 2.0           # s，碰到桩或超时就交回回充板引导
+
+# 对接时的充电确认与按压重试
+CHARGE_CURRENT_THRESHOLD = 600.0   # mA，只碰到检测区时电流也有几百 mA
+CHARGE_CONFIRM_DURATION = 1.0      # 电流需连续保持的秒数
+FRAME_TIMEOUT = 0.5                # 帧间隔超过该值则停车并重新计时
+PRESSURE_RETRY_TIMEOUT = 60.0      # 从第一次按压开始累计
+PRESSURE_PULL_SPEED = 0.05         # 按压未充上电时向前退开，再由回充板引导重新倒车
+DOCKING_TOTAL_TIMEOUT = 180.0
+
 if os.name == 'nt':
     import msvcrt
 else:
@@ -473,60 +487,121 @@ class CombinedAutoRecharger(Node):
             
             self.serial_control_active = True
             print_and_fixRetract(f'{GREEN}Serial control started successfully{RESET}')
-            
+
+            docking_start = time.monotonic()
+            pressure_total_start = None
+            pressure_start = None
+            push_pending = False
+            push_start = None
+            charge_confirm_start = None
+            last_frame_time = None
+            last_mode = None
+
             while self.serial_control_active:
-                # 开始读取数据
-                x_speed, z_speed, which_mode, infrared_bits = self.parser.read_serial_data()
-                
-                if infrared_bits[7] == 0:  # 无障碍物
-                    if which_mode == 0x01:  # 正常模式
-                        # 直接发布ROS2 Twist消息
-                        twist_msg = Twist()
-                        twist_msg.linear.x = float(x_speed)
-                        twist_msg.linear.y = 0.0
-                        twist_msg.angular.z = float(z_speed)
-                        self.cmd_vel_pub.publish(twist_msg)
-                        print_and_fixRetract(f'Normal mode - Speed: x={x_speed}, z={z_speed}')
-                        
-                    elif which_mode == 0xBB:  # 测压区
-                        # 停止运动
-                        stop_msg = Twist()
-                        self.cmd_vel_pub.publish(stop_msg)
-                        print_and_fixRetract(f'{YELLOW}Pressure zone - Stop movement{RESET}')
-                        
-                    elif which_mode == 0xAA:  # 充电区
-                        # 停止运动
-                        stop_msg = Twist()
-                        self.cmd_vel_pub.publish(stop_msg)
-                        print_and_fixRetract(f'{GREEN}Charging zone - Stop movement{RESET}')
-                        break  # 充电完成后退出
-                        
-                    elif which_mode == 0xCF:  # 急停模式
-                        emergency_stop_msg = Twist()  # 所有速度都为0
-                        self.cmd_vel_pub.publish(emergency_stop_msg)
-                        print_and_fixRetract(f'{RED}Emergency stop mode - Immediate stop{RESET}')
-                        break
-                        
-                else:  # 检测到障碍物
-                    obstacle_stop_msg = Twist()  # 所有速度都为0
-                    self.cmd_vel_pub.publish(obstacle_stop_msg)
-                    print_and_fixRetract(f'{RED}Obstacle detected - Stop movement{RESET}')
+                if time.monotonic() - docking_start >= DOCKING_TOTAL_TIMEOUT:
+                    self.publish_speed()
+                    print_and_fixRetract(f'{RED}Docking failed: no stable charging current within '
+                                         f'{DOCKING_TOTAL_TIMEOUT:.0f} s{RESET}')
                     break
-                    
+
+                frame = self.parser.read_frame(FRAME_TIMEOUT)
+                if frame is None:
+                    self.publish_speed()
+                    charge_confirm_start = None
+                    last_frame_time = None
+                    continue
+
+                now = time.monotonic()
+                if last_frame_time is not None and now - last_frame_time > FRAME_TIMEOUT:
+                    charge_confirm_start = None
+                last_frame_time = now
+                mode = frame['mode']
+                current = frame['actual_current']
+
+                if current >= CHARGE_CURRENT_THRESHOLD:
+                    self.publish_speed()
+                    last_mode = None
+                    if charge_confirm_start is None:
+                        charge_confirm_start = now
+                    elif now - charge_confirm_start >= CHARGE_CONFIRM_DURATION:
+                        print_and_fixRetract(f'{GREEN}Charging confirmed: {current:.0f} mA held '
+                                             f'{CHARGE_CONFIRM_DURATION:.1f} s{RESET}')
+                        break
+                    continue
+                charge_confirm_start = None
+
+                if frame['infrared_bits'][7] or mode in (0xAA, 0xCF):
+                    # 充电标志和充电区状态在没充上电时也会出现，只停车等电流
+                    self.publish_speed()
+                    push_start = None
+                    if last_mode != 'contact':
+                        print_and_fixRetract(f'{YELLOW}Contact (mode 0x{mode:02X}) - '
+                                             f'waiting for charging current{RESET}')
+                        last_mode = 'contact'
+
+                elif mode == 0x01:
+                    if push_pending:
+                        push_pending = False
+                        push_start = now
+                        print_and_fixRetract(f'{YELLOW}Retry push - reversing back on our own, '
+                                             f'left side first{RESET}')
+                    if push_start is not None and now - push_start < RETRY_PUSH_TIMEOUT:
+                        linear_x, angular_z = -RETRY_PUSH_SPEED, RETRY_PUSH_TURN
+                    else:
+                        push_start = None
+                        linear_x, angular_z = frame['x_speed'], frame['z_speed']
+                    self.publish_speed(linear_x, angular_z)
+                    print_and_fixRetract(f'Normal mode - board x={frame["x_speed"]}, z={frame["z_speed"]} '
+                                         f'-> sent x={linear_x:.3f}, z={angular_z:.3f}')
+                    last_mode = mode
+
+                elif mode == 0xBB:
+                    push_pending = True
+                    push_start = None
+                    if pressure_total_start is None:
+                        pressure_total_start = now
+                    if last_mode != 0xBB:
+                        print_and_fixRetract(f'{YELLOW}Pressure zone without charging current - '
+                                             f'pulling forward to retry{RESET}')
+                        last_mode = 0xBB
+                        pressure_start = now
+                    pressure_elapsed = now - pressure_total_start
+                    if pressure_elapsed >= PRESSURE_RETRY_TIMEOUT:
+                        self.publish_speed()
+                        print_and_fixRetract(f'{RED}Docking failed: still no charging current after '
+                                             f'{PRESSURE_RETRY_TIMEOUT:.0f} s of pressure retries, '
+                                             f'check contact alignment{RESET}')
+                        break
+                    pull_duration = 1.0 if pressure_elapsed >= 5.0 else 0.5
+                    if now - pressure_start < pull_duration:
+                        self.publish_speed(PRESSURE_PULL_SPEED)
+                    else:
+                        self.publish_speed()
+                        last_mode = None
+
+                else:
+                    self.publish_speed()
+                    push_start = None
+                    if last_mode != mode:
+                        print_and_fixRetract(f'{YELLOW}Unknown mode 0x{mode:02X} - holding{RESET}')
+                        last_mode = mode
+
         except KeyboardInterrupt:
             print_and_fixRetract("Serial control interrupted by user")
-            # 发布停止消息
-            emergency_stop = Twist()
-            self.cmd_vel_pub.publish(emergency_stop)
+            self.publish_speed()
         except Exception as e:
             print_and_fixRetract(f"{RED}Serial control error: {e}{RESET}")
-            # 发布停止消息
-            emergency_stop = Twist()
-            self.cmd_vel_pub.publish(emergency_stop)
+            self.publish_speed()
         finally:
             if self.parser:
                 self.parser.close_serial()
             print_and_fixRetract("Serial control stopped")
+
+    def publish_speed(self, linear_x=0.0, angular_z=0.0):
+        twist_msg = Twist()
+        twist_msg.linear.x = float(linear_x)
+        twist_msg.angular.z = float(angular_z)
+        self.cmd_vel_pub.publish(twist_msg)
 
     def stop_serial_control(self):
         """停止串口控制功能"""
