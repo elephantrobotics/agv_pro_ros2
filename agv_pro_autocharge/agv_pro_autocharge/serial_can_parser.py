@@ -4,10 +4,11 @@ import serial
 import time
 
 class SerialCANParser:
-    def __init__(self, serial_port='/dev/ttyCH341USB0', baudrate=9600, timeout=1):
+    def __init__(self, serial_port='/dev/ttyCH341USB0', baudrate=9600, timeout=1, verbose=True):
         self.serial_port = serial_port  # 串口名称
         self.baudrate = baudrate  # 波特率
         self.timeout = timeout  # 超时设置
+        self.verbose = verbose
         self.ser = None  # 串口对象
         self.buffer = bytearray()  # 存储当前读取的字节
         self.max_retries = 3  # 最大重试次数
@@ -74,7 +75,9 @@ class SerialCANParser:
         # 处理红外数据
         self.infrared_bits = [(self.infrared >> (7 - i)) & 0x01 for i in range(8)]
         
-        # 打印或处理数据
+        # 回充节点自行限频显示电流，独立调试时保留逐帧输出。
+        if not self.verbose:
+            return
         print(f"X Speed: {self.x_speed:.3f}, Y Speed: {self.y_speed}, Z Speed: {self.z_speed:.3f}, "
               f"Actual Current: {self.actual_current:.3f} mA, Infrared: {self.infrared}")
               
