@@ -34,8 +34,6 @@ from nav_msgs.msg import Odometry
 # 键盘控制相关
 import sys
 import select
-import termios
-import tty
 
 # 延迟相关
 import time
@@ -104,6 +102,8 @@ RETRY_PUSH_TURN = 0.10
 RETRY_PUSH_TIMEOUT = 2.0
 CHARGE_CURRENT_THRESHOLD = 600.0   # mA
 CHARGE_CONFIRM_DURATION = 1.0
+DOCKING_LOG_INTERVAL = 1.0         # 对接期间的状态打印间隔（秒）
+CURRENT_LOG_INTERVAL = 0.1         # 电流打印间隔（秒），不影响逐帧判定
 FRAME_TIMEOUT = 0.5
 PRESSURE_RETRY_TIMEOUT = 60.0
 PRESSURE_PULL_SPEED = 0.05
@@ -114,32 +114,22 @@ if os.name == 'nt':
 else:
     import termios
     import tty
-	
-settings = None
-if os.name != 'nt' and sys.stdin.isatty():
-    settings = list(termios.tcgetattr(sys.stdin))
 
-def get_key(settings):
+
+def get_key():
     if os.name == 'nt':
         return msvcrt.getch().decode('utf-8')
-    else:
-        if sys.stdin.isatty():
-            tty.setraw(sys.stdin.fileno())
-        rlist, _, _ = select.select([sys.stdin], [], [], 0.1)
-        if rlist:
-            key = sys.stdin.read(1)
-        else:
-            key = ''
-        if sys.stdin.isatty() and settings:
-            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, settings)
-        return key
+    ready, _, _ = select.select([sys.stdin], [], [], 0.1)
+    if not ready:
+        return ''
+    # 与 select 一样直接读文件描述符，避免文本缓冲预读后续按键。
+    data = os.read(sys.stdin.fileno(), 1)
+    return data.decode('latin-1') if data else None
 
-def print_and_fixRetract(str):
-    global settings
-    '''键盘控制会导致回调函数内使用print()出现自动缩进的问题，此函数可以解决该现象'''
-    if sys.stdin.isatty() and settings:
-        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, settings)
-    print(str)
+
+def print_and_fixRetract(message):
+    print(message, flush=True)
+
 
 class CombinedAutoRecharger(Node):
     def __init__(self):
@@ -149,13 +139,14 @@ class CombinedAutoRecharger(Node):
 
         print_and_fixRetract('Combined Auto Recharger Node Started!')
 
-        # 导航状态标记
-        self.navigation_active = False
-        
+        # 主线程提交请求，ROS 定时器消费，直至串口线程退出才允许下一次回充。
+        self._request_lock = threading.Lock()
+        self.navigation_requested = False
+        self.recharge_active = False
+
         # 串口控制相关
         self.parser = None
         self.serial_control_active = False
-        self.navigation_requested = False  # 添加导航请求标志
         
         # 创建导航器
         self.navigator = BasicNavigator()
@@ -185,7 +176,6 @@ class CombinedAutoRecharger(Node):
         self.update_charger_visualization()
 
         print_and_fixRetract('Combined auto recharger node initialized successfully!')
-        print_and_fixRetract(f'{GREEN}Press "q" to start navigation, Ctrl+C to exit{RESET}')
 
     def load_nav_goal_params(self):
         """加载导航目标参数（前方距离和角度）"""
@@ -226,30 +216,36 @@ class CombinedAutoRecharger(Node):
             )
 
     def check_navigation_request(self):
-        '''检查是否有导航请求'''
-        if self.navigation_requested and not self.navigation_active:
+        with self._request_lock:
+            if not self.navigation_requested:
+                return
             self.navigation_requested = False
-            self.navigation_active = True
+
+        try:
             print_and_fixRetract(f"{BLUE}Processing navigation request...{RESET}")
-            
-            # 在ROS2线程中执行导航
-            result = self.execute_navigation_internal()
-            
-            if result:
+            if self.execute_navigation_internal():
                 print_and_fixRetract(f"{GREEN}Navigation successful! Starting serial control...{RESET}")
-                # 在ROS2线程中启动串口控制
                 self.start_serial_control_async()
-            else:
-                print_and_fixRetract(f"{RED}Navigation failed{RESET}")
-                self.navigation_active = False
+                return
+            print_and_fixRetract(f"{RED}Navigation failed{RESET}")
+        except Exception as e:
+            print_and_fixRetract(f"{RED}Failed to start docking: {e}{RESET}")
+        self._finish_recharge()
+
+    def _finish_recharge(self):
+        with self._request_lock:
+            self.serial_control_active = False
+            self.recharge_active = False
 
     def request_navigation(self):
         '''请求开始导航'''
-        if not self.navigation_active:
+        with self._request_lock:
+            if self.recharge_active:
+                return False
+            self.recharge_active = True
             self.navigation_requested = True
-            print_and_fixRetract(f"{BLUE}Navigation request queued...{RESET}")
-        else:
-            print_and_fixRetract(f"{YELLOW}Navigation already in progress{RESET}")
+        print_and_fixRetract(f"{BLUE}Navigation request queued...{RESET}")
+        return True
 
     def load_charger_position(self):
         '''加载充电桩位置信息'''
@@ -386,8 +382,7 @@ class CombinedAutoRecharger(Node):
 
     def execute_navigation(self):
         """外部调用的导航接口"""
-        self.request_navigation()
-        return True  # 返回True表示请求已提交
+        return self.request_navigation()
 
     def execute_navigation_internal(self):
         """内部执行导航任务"""
@@ -404,7 +399,6 @@ class CombinedAutoRecharger(Node):
             yaw = 2 * math.atan2(orien_z, orien_w)  # 只考虑z/w分量
         except Exception as e:
             print_and_fixRetract(f"{RED}Failed to read charger position file: {e}{RESET}")
-            self.navigation_active = False
             return False
 
         # 计算目标点位置
@@ -425,7 +419,6 @@ class CombinedAutoRecharger(Node):
         print_and_fixRetract(f"{BLUE}Executing navigation...{RESET}")
         result1 = self.nav_through_pose([goal_pose], verbose=False)
         print_and_fixRetract(f"Navigation result: {result1}")
-        self.navigation_active = False
         return result1
 
     def create_pose(self, x, y, z, w):
@@ -442,7 +435,9 @@ class CombinedAutoRecharger(Node):
     def nav_through_pose(self, goal_poses, verbose: bool = False) -> bool:
         """执行多点导航任务"""
         # 开始执行多点导航任务
-        self.navigator.goThroughPoses(goal_poses)
+        if not self.navigator.goThroughPoses(goal_poses):
+            print_and_fixRetract(f'{RED}Navigation goal rejected{RESET}')
+            return False
 
         # 等待导航任务完成，监控导航状态
         while not self.navigator.isTaskComplete():
@@ -454,6 +449,7 @@ class CombinedAutoRecharger(Node):
         # 根据导航结果返回相应状态
         result = self.navigator.getResult()
         if result == TaskResult.SUCCEEDED:
+            self._log_nav_feedback(goal_poses[-1])
             print_and_fixRetract(f'{GREEN}Navigation successful!{RESET}')
             return True
         elif result == TaskResult.CANCELED:
@@ -464,26 +460,59 @@ class CombinedAutoRecharger(Node):
             print_and_fixRetract(f'{RED}Invalid navigation result!{RESET}')
         return False
 
+    def _log_nav_feedback(self, goal):
+        # 只读 Nav2 已有反馈，不等待新的 TF，也不把上一次导航的缓存当成本次结果。
+        feedback = self.navigator.getFeedback()
+        pose = getattr(feedback, 'current_pose', None)
+        if pose is None or pose.header.frame_id != goal.header.frame_id:
+            print_and_fixRetract('Nav2 last feedback unavailable in goal frame')
+            return
+        stamp = pose.header.stamp
+        start = goal.header.stamp
+        if (stamp.sec, stamp.nanosec) < (start.sec, start.nanosec):
+            print_and_fixRetract('Nav2 last feedback predates this goal, skipped')
+            return
+
+        position = pose.pose.position
+        target = goal.pose.position
+        distance = math.hypot(position.x - target.x, position.y - target.y)
+        age = (self.get_clock().now().nanoseconds - (stamp.sec * 10**9 + stamp.nanosec)) / 1e9
+
+        def yaw_deg(q):
+            return math.degrees(math.atan2(2 * (q.w * q.z + q.x * q.y),
+                                           1 - 2 * (q.y * q.y + q.z * q.z)))
+
+        yaw = yaw_deg(pose.pose.orientation)
+        goal_yaw = yaw_deg(goal.pose.orientation)
+        yaw_error = (yaw - goal_yaw + 180.0) % 360.0 - 180.0
+        print_and_fixRetract(f'Nav2 last feedback ({pose.header.frame_id}, age={age:.3f} s): '
+                             f'x={position.x:.3f}, y={position.y:.3f}, yaw={yaw:.1f} deg, '
+                             f'goal yaw={goal_yaw:.1f} deg, yaw error={yaw_error:+.1f} deg, '
+                             f'position error={distance:.3f} m')
+
     def start_serial_control_async(self):
         """异步启动串口控制功能"""
         def serial_control_thread():
-            self.start_serial_control()
-        
+            try:
+                self.start_serial_control()
+            finally:
+                self._finish_recharge()
+
         # 在新线程中启动串口控制，避免阻塞ROS2主线程
         serial_thread = threading.Thread(target=serial_control_thread, daemon=True)
+        self.serial_control_active = True
         serial_thread.start()
 
     def start_serial_control(self):
         """启动串口控制功能"""
         print_and_fixRetract(f"{BLUE}Starting serial control...{RESET}")
         try:
-            self.parser = SerialCANParser('/dev/agvpro_ec130', 9600, 1)
+            self.parser = SerialCANParser('/dev/agvpro_ec130', 9600, 1, verbose=False)
             self.parser.open_serial()  # 打开usb串口
             
             # 发送AT 命令从透传模式进入AT指令模式
             self.parser.send_at_commands(["AT+CG", "AT+AT"])
             
-            self.serial_control_active = True
             print_and_fixRetract(f'{GREEN}Serial control started successfully{RESET}')
 
             docking_start = time.monotonic()
@@ -494,6 +523,8 @@ class CombinedAutoRecharger(Node):
             charge_confirm_start = None
             last_frame_time = None
             last_mode = None
+            next_current_log = 0.0
+            next_motion_log = 0.0
 
             while self.serial_control_active:
                 if time.monotonic() - docking_start >= DOCKING_TOTAL_TIMEOUT:  # 对接超时
@@ -503,32 +534,48 @@ class CombinedAutoRecharger(Node):
                     break
 
                 frame = self.parser.read_frame(FRAME_TIMEOUT)
-                if frame is None:  # 串口无数据
-                    self.publish_speed()
-                    charge_confirm_start = None
-                    last_frame_time = None
-                    continue
-
                 now = time.monotonic()
-                if last_frame_time is not None and now - last_frame_time > FRAME_TIMEOUT:
+                if frame is None or (last_frame_time is not None and now - last_frame_time > FRAME_TIMEOUT):
+                    if frame is None:
+                        self.publish_speed()
+                    if charge_confirm_start is not None:
+                        print_and_fixRetract(f'Charge confirmation reset at t={now - docking_start:.3f} s: '
+                                             f'frame gap {now - last_frame_time:.3f} s')
                     charge_confirm_start = None
+                    next_current_log = 0.0
+                    if frame is None:
+                        last_frame_time = None
+                        continue
                 last_frame_time = now
                 mode = frame['mode']
                 current = frame['actual_current']
+                contact = frame['infrared_bits'][7] or mode in (0xAA, 0xCF)
+                if current < CHARGE_CURRENT_THRESHOLD and charge_confirm_start is not None:
+                    print_and_fixRetract(f'Charge confirmation reset at t={now - docking_start:.3f} s: '
+                                         f'{current:.0f} mA < {CHARGE_CURRENT_THRESHOLD:.0f} mA '
+                                         f'(mode 0x{mode:02X})')
+                    charge_confirm_start = None
+                    next_current_log = now + CURRENT_LOG_INTERVAL
 
                 if current >= CHARGE_CURRENT_THRESHOLD:  # 充电电流达标
                     self.publish_speed()
                     last_mode = None
                     if charge_confirm_start is None:
                         charge_confirm_start = now
-                    elif now - charge_confirm_start >= CHARGE_CONFIRM_DURATION:
-                        print_and_fixRetract(f'{GREEN}Charging confirmed: {current:.0f} mA held '
-                                             f'{CHARGE_CONFIRM_DURATION:.1f} s{RESET}')
+                        confirm_min_current = current
+                        confirm_samples = 0
+                        next_current_log = 0.0  # 首次达标立即打印
+                    # 统计确认窗口内的每一帧，包括未打印的帧。
+                    confirm_min_current = min(confirm_min_current, current)
+                    confirm_samples += 1
+                    if now - charge_confirm_start >= CHARGE_CONFIRM_DURATION:
+                        print_and_fixRetract(f'{GREEN}Charging confirmed: {current:.0f} mA '
+                                             f'(mode 0x{mode:02X}, t={now - docking_start:.3f} s), '
+                                             f'{confirm_samples} samples >= {CHARGE_CURRENT_THRESHOLD:.0f} mA '
+                                             f'over {now - charge_confirm_start:.3f} s, '
+                                             f'min={confirm_min_current:.0f} mA{RESET}')
                         break
-                    continue
-                charge_confirm_start = None
-
-                if frame['infrared_bits'][7] or mode in (0xAA, 0xCF):  # 接触充电桩
+                elif contact:  # 接触充电桩
                     self.publish_speed()
                     push_start = None
                     if last_mode != 'contact':
@@ -548,8 +595,10 @@ class CombinedAutoRecharger(Node):
                         push_start = None
                         linear_x, angular_z = frame['x_speed'], frame['z_speed']
                     self.publish_speed(linear_x, angular_z)
-                    print_and_fixRetract(f'Normal mode - board x={frame["x_speed"]}, z={frame["z_speed"]} '
-                                         f'-> sent x={linear_x:.3f}, z={angular_z:.3f}')
+                    if now >= next_motion_log:
+                        print_and_fixRetract(f'Normal mode - board x={frame["x_speed"]}, z={frame["z_speed"]} '
+                                             f'-> sent x={linear_x:.3f}, z={angular_z:.3f}')
+                        next_motion_log = now + DOCKING_LOG_INTERVAL
                     last_mode = mode
 
                 elif mode == 0xBB:  # 测压区
@@ -582,6 +631,18 @@ class CombinedAutoRecharger(Node):
                     if last_mode != mode:
                         print_and_fixRetract(f'{YELLOW}Unknown mode 0x{mode:02X} - holding{RESET}')
                         last_mode = mode
+
+                # 只使用当前反馈帧，接触、测压或确认电流时限频显示，成功提示不受限。
+                if (contact or mode == 0xBB or charge_confirm_start is not None) and now >= next_current_log:
+                    if charge_confirm_start is None:
+                        status = f'below {CHARGE_CURRENT_THRESHOLD:.0f} mA'
+                    else:
+                        status = (f'>= {CHARGE_CURRENT_THRESHOLD:.0f} mA for '
+                                  f'{int((now - charge_confirm_start) * 1000)}/'
+                                  f'{int(CHARGE_CONFIRM_DURATION * 1000)} ms')
+                    print_and_fixRetract(f'Docking current: {current:.0f} mA '
+                                         f'(mode 0x{mode:02X}, t={now - docking_start:.3f} s) {status}')
+                    next_current_log = now + CURRENT_LOG_INTERVAL
 
         except KeyboardInterrupt:
             print_and_fixRetract("Serial control interrupted by user")
@@ -625,6 +686,7 @@ def main(args=None):
     rclpy.init(args=args)
     
     combined_recharger = None
+    settings = None
     try:
         combined_recharger = CombinedAutoRecharger()
         
@@ -632,7 +694,6 @@ def main(args=None):
         print_and_fixRetract("Node functions:")
         print_and_fixRetract("- Listening for charger position updates on /charger_position_update")
         print_and_fixRetract("- Publishing visualization markers on /goal_marker every 2 seconds")
-        print_and_fixRetract("- Press 'q' to start navigation to charger position")
         print_and_fixRetract("- Navigation success will trigger serial control")
         
         # 启动ROS2事件循环线程
@@ -640,43 +701,41 @@ def main(args=None):
             try:
                 rclpy.spin(combined_recharger)
             except Exception as spin_error:
-                print_and_fixRetract(f"ROS2 spin error: {spin_error}")
+                if rclpy.ok():
+                    print_and_fixRetract(f"ROS2 spin error: {spin_error}")
 
         ros2_thread = threading.Thread(target=ros2_spin, daemon=True)
         ros2_thread.start()
         
-        # 键盘监听循环
+        # 仅在进入监听时切换一次。保留输出换行和 Ctrl+C，不清空已到达的按键。
+        if os.name != 'nt' and sys.stdin.isatty():
+            settings = termios.tcgetattr(sys.stdin)
+            tty.setcbreak(sys.stdin.fileno(), termios.TCSANOW)
+
         print_and_fixRetract(f"{GREEN}Press 'q' to start navigation, Ctrl+C to exit{RESET}")
         print_and_fixRetract("Waiting for keyboard input...")
         
-        while True:
-            try:
-                key = get_key(settings)
-                if key:
-                    print_and_fixRetract(f"Key pressed: {repr(key)}")  # 调试信息
-                    if key.lower() == 'q':
-                        print_and_fixRetract(f"{BLUE}Navigation command received!{RESET}")
-                        
-                        # 请求导航任务（异步执行）
-                        combined_recharger.execute_navigation()
-                    
-                    elif key == '\x03':  # Ctrl+C
-                        break
-                
-                time.sleep(0.1)  # 避免过度占用CPU
-            except KeyboardInterrupt:
+        next_busy_log = 0.0
+        while rclpy.ok():
+            key = get_key()
+            if key is None or key == '\x03':  # EOF 或 Ctrl+C
                 break
-            except Exception as e:
-                print_and_fixRetract(f"Keyboard input error: {e}")
-                time.sleep(0.5)
+            if key.lower() == 'q' and not combined_recharger.execute_navigation():
+                now = time.monotonic()
+                if now >= next_busy_log:
+                    print_and_fixRetract(f"{YELLOW}Recharging already in progress, ignoring 'q'{RESET}")
+                    next_busy_log = now + DOCKING_LOG_INTERVAL
             
     except KeyboardInterrupt:
         print_and_fixRetract("\nShutting down combined auto recharger node...")
     finally:
+        if settings is not None:
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, settings)
         if combined_recharger:
             combined_recharger.stop_serial_control()
             combined_recharger.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
         print_and_fixRetract("Program exited safely")
 
 if __name__ == '__main__':
